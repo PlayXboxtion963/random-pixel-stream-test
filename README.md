@@ -22,16 +22,6 @@
 - `G`：GPU 模式（更快）
 - `C`：CPU 模式（随机性更强）
 
-### 本地运行
-
-直接双击 `random-pixel-stream-test.html`，或在目录下运行：
-
-```bash
-python -m http.server 8000
-```
-
-然后打开 <http://localhost:8000/random-pixel-stream-test.html>。
-
 ### 在线地址
 
 https://PlayXboxtion963.github.io/random-pixel-stream-test/
@@ -57,16 +47,6 @@ Shortcuts:
 - `Space`: Pause / resume
 - `G`: GPU mode (faster)
 - `C`: CPU mode (stronger randomness)
-
-### Run locally
-
-Open `random-pixel-stream-test.html` directly, or run this in the folder:
-
-```bash
-python -m http.server 8000
-```
-
-Then visit <http://localhost:8000/random-pixel-stream-test.html>.
 
 ### Live demo
 
