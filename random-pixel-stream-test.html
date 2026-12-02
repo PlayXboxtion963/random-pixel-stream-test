@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>随机像素串流压力测试</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; margin: 0; overflow: hidden;
+    background: #000;
+  }
+  canvas {
+    position: fixed; inset: 0;
+    width: 100vw; height: 100vh;
+    display: none;
+    image-rendering: pixelated;
+  }
+  canvas.active { display: block; }
+  #hud {
+    position: fixed; z-index: 10; left: 12px; top: 12px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #fff;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre;
+    pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0,0,0,.9), 0 0 6px rgba(0,0,0,.6);
+  }
+  body.hide-hud #hud { display: none; }
+  #fsBtn {
+    position: fixed; z-index: 20; right: 12px; bottom: 12px;
+    width: 28px; height: 28px;
+    display: grid; place-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #fff;
+    cursor: pointer;
+    opacity: .8;
+    filter: drop-shadow(0 1px 2px rgba(0,0,0,.9));
+  }
+  #fsBtn:hover { opacity: 1; }
+  #fsBtn svg { width: 18px; height: 18px; display: block; }
+</style>
+</head>
+<body>
+<canvas id="gpuCanvas" class="active"></canvas>
+<canvas id="cpuCanvas"></canvas>
+<div id="hud"></div>
+<button id="fsBtn" type="button" aria-label="切换全屏"></button>
+
+<script>
+(() => {
+  'use strict';
+
+  const gpuCanvas = document.getElementById('gpuCanvas');
+  const cpuCanvas = document.getElementById('cpuCanvas');
+  const hud = document.getElementById('hud');
+  const fsBtn = document.getElementById('fsBtn');
+
+  const HAS_CRYPTO = !!(globalThis.crypto && globalThis.crypto.getRandomValues);
+  const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+  const RGB_MASK = LITTLE_ENDIAN ? 0x00ffffff : 0xffffff00;
+  const ALPHA_MASK = LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
+
+  let mode = 'gpu';
+  let width = 1, height = 1;
+  let paused = false;
+  let frameNo = 0;
+  let measuredFps = 0;
+  const startedAt = performance.now();
+  let statStart = performance.now();
+  let drawCount = 0;
+
+  function fillRandomBytes(u8) {
+    if (HAS_CRYPTO) {
+      // getRandomValues 单次上限通常为 65536 字节，必须分块。
+      const CHUNK = 65536;
+      for (let off = 0; off < u8.length; off += CHUNK) {
+        crypto.getRandomValues(u8.subarray(off, Math.min(off + CHUNK, u8.length)));
+      }
+    } else {
+      for (let i = 0; i < u8.length; i++) u8[i] = (Math.random() * 256) | 0;
+    }
+  }
+
+  function fillRandomU32(arr) {
+    if (HAS_CRYPTO) {
+      crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i++) arr[i] = (Math.random() * 4294967296) >>> 0;
+    }
+  }
+
+  // ---------- WebGL2 模式：高速伪随机，每帧换随机种子 ----------
+  let gl = null, glProgram = null, glUniforms = null;
+  const glSeed = new Uint32Array(2);
+
+  function initGL() {
+    gl = gpuCanvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance',
+      desynchronized: true
+    });
+    if (!gl) return false;
+
+    const vsSource = `#version 300 es
+      precision highp float;
+      void main() {
+        vec2 p[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+        gl_Position = vec4(p[gl_VertexID], 0.0, 1.0);
+      }`;
+
+    const fsSource = `#version 300 es
+      precision highp float;
+      precision highp int;
+      uniform uvec2 uResolution;
+      uniform uvec2 uSeed;
+      uniform uint uFrame;
+      out vec4 fragColor;
+
+      uint pcg(uint v) {
+        uint state = v * 747796405u + 2891336453u;
+        uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return (word >> 22u) ^ word;
+      }
+
+      void main() {
+        uvec2 p = uvec2(gl_FragCoord.xy);
+        uint idx = p.y * uResolution.x + p.x;
+        uint h = pcg(idx ^ uSeed.x ^ (uFrame * 0x9e3779b9u));
+        h = pcg(h ^ uSeed.y ^ 0x85ebca6bu);
+        uint r = pcg(h ^ 0x27d4eb2fu) & 255u;
+        uint g = pcg(h ^ 0x165667b1u) & 255u;
+        uint b = pcg(h ^ 0x7feb352du) & 255u;
+        fragColor = vec4(float(r) / 255.0, float(g) / 255.0, float(b) / 255.0, 1.0);
+      }`;
+
+    try {
+      const vs = compileShader(gl.VERTEX_SHADER, vsSource);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
+      glProgram = gl.createProgram();
+      gl.attachShader(glProgram, vs);
+      gl.attachShader(glProgram, fs);
+      gl.linkProgram(glProgram);
+      if (!gl.getProgramParameter(glProgram, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(glProgram));
+      }
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      gl.useProgram(glProgram);
+
+      glUniforms = {
+        resolution: gl.getUniformLocation(glProgram, 'uResolution'),
+        seed: gl.getUniformLocation(glProgram, 'uSeed'),
+        frame: gl.getUniformLocation(glProgram, 'uFrame')
+      };
+
+      gl.disable(gl.DITHER);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      return true;
+    } catch (err) {
+      console.error('WebGL2 初始化失败：', err);
+      gl = null;
+      return false;
+    }
+  }
+
+  function compileShader(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error(log);
+    }
+    return shader;
+  }
+
+  function drawGPU() {
+    if (!gl) return false;
+    fillRandomU32(glSeed); // 每帧新种子，帧间不可预测
+    gl.useProgram(glProgram);
+    gl.uniform2ui(glUniforms.resolution, width, height);
+    gl.uniform2ui(glUniforms.seed, glSeed[0], glSeed[1]);
+    gl.uniform1ui(glUniforms.frame, frameNo >>> 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return true;
+  }
+
+  // ---------- CPU 模式：Web Crypto 逐帧真随机 ----------
+  let ctx2d = null, imageData = null, bytes = null, pixels32 = null;
+
+  function initCPU() {
+    ctx2d = cpuCanvas.getContext('2d', { alpha: false, desynchronized: true });
+    return !!ctx2d;
+  }
+
+  function drawCPU() {
+    if (!ctx2d || !imageData) return false;
+    fillRandomBytes(bytes);
+    for (let i = 0; i < pixels32.length; i++) {
+      pixels32[i] = (pixels32[i] & RGB_MASK) | ALPHA_MASK; // Alpha 固定 255
+    }
+    ctx2d.putImageData(imageData, 0, 0);
+    return true;
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = Math.max(1, Math.floor(window.innerWidth * dpr));
+    height = Math.max(1, Math.floor(window.innerHeight * dpr));
+
+    for (const c of [gpuCanvas, cpuCanvas]) {
+      c.width = width;
+      c.height = height;
+    }
+    if (gl) gl.viewport(0, 0, width, height);
+
+    if (ctx2d) {
+      imageData = ctx2d.createImageData(width, height);
+      bytes = new Uint8Array(imageData.data.buffer);
+      pixels32 = new Uint32Array(imageData.data.buffer);
+    }
+
+    updateHUD();
+  }
+
+  function setMode(next) {
+    if (next === 'gpu' && !gl && !initGL()) next = 'cpu';
+    if (next === 'cpu' && !ctx2d && !initCPU()) next = 'gpu';
+    mode = next;
+    gpuCanvas.classList.toggle('active', mode === 'gpu');
+    cpuCanvas.classList.toggle('active', mode === 'cpu');
+    resize();
+    updateHUD();
+  }
+
+  function loop(now) {
+    requestAnimationFrame(loop);
+
+    if (paused) {
+      statStart = now;
+      drawCount = 0;
+      return;
+    }
+
+    const ok = mode === 'gpu' ? drawGPU() : drawCPU();
+
+    if (ok) {
+      frameNo = (frameNo + 1) >>> 0;
+      drawCount++;
+    }
+
+    if (now - statStart >= 500) {
+      measuredFps = drawCount * 1000 / (now - statStart);
+      drawCount = 0;
+      statStart = now;
+      updateHUD();
+    }
+  }
+
+  function updateHUD() {
+    const mb = width * height * 3 * measuredFps / 1e6;
+    if (performance.now() - startedAt < 2000) {
+      hud.textContent =
+        `分辨率: ${width} × ${height}\n` +
+        `帧率: ${measuredFps.toFixed(1)}\n` +
+        `理论带宽: ${mb.toFixed(1)} MB/s`;
+    } else {
+      hud.textContent =
+        `${width} × ${height}\n` +
+        `${measuredFps.toFixed(1)}\n` +
+        `${mb.toFixed(1)} MB/s`;
+    }
+  }
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    } else if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }
+
+  const ICON_ENTER = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
+  const ICON_EXIT = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h3a2 2 0 0 0 2-2V3M21 8h-3a2 2 0 0 1-2-2V3M21 16h-3a2 2 0 0 0-2 2v3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
+
+  function updateFsBtn() {
+    const inFull = !!document.fullscreenElement;
+    fsBtn.innerHTML = inFull ? ICON_EXIT : ICON_ENTER;
+    fsBtn.setAttribute('aria-label', inFull ? '退出全屏' : '进入全屏');
+  }
+
+  fsBtn.addEventListener('click', toggleFullscreen);
+  document.addEventListener('fullscreenchange', updateFsBtn);
+  updateFsBtn();
+
+  window.addEventListener('resize', resize);
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (e.code === 'Space') {
+      paused = !paused;
+      updateHUD();
+      e.preventDefault();
+    } else if (k === 'f') {
+      toggleFullscreen();
+    } else if (k === 'h') {
+      document.body.classList.toggle('hide-hud');
+    } else if (k === 'g') {
+      setMode('gpu');
+    } else if (k === 'c') {
+      setMode('cpu');
+    }
+  });
+
+  setMode('gpu');
+  setTimeout(updateHUD, 2000);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
